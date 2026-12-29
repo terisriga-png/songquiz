@@ -1,0 +1,312 @@
+<!-- ... existing code ... -->
+        <div class="setting-section">
+          <div class="setting-section-title">🔑 YouTube Data API v3 키</div>
+          <div style="display:flex; gap:8px;">
+            <input type="password" id="input-api-key" placeholder="API 키 입력 (이 브라우저에만 저장됨)" style="flex:1;" />
+            <button class="btn btn-primary btn-sm" id="btn-verify-api-key">키 확인</button>
+          </div>
+          <div id="api-key-status" style="font-size:12px; color:var(--text-sub);">
+            키가 없으면 유튜브 검색 페이지가 새 탭으로 자동 열립니다.
+          </div>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-section-title">🔥 Firebase 설정 JSON (선택: Vercel에서 학생 QR 실시간 참여용)</div>
+          <textarea id="input-firebase-config" rows="3" placeholder='{"apiKey":"...","authDomain":"...","projectId":"..."}' style="width:100%; font-family:monospace; font-size:12px; color:#fff; background:rgba(9,13,36,0.75); border:1.5px solid rgba(255,255,255,0.22); border-radius:10px; padding:9px 12px; resize:vertical;"></textarea>
+          <div id="firebase-config-status" style="font-size:12px; color:var(--text-sub);">
+            비워두면 교사용 단독 퀴즈 모드로 오류 없이 동작합니다. (Vercel 배포 후 학생 QR 참여를 쓸 때만 입력)
+          </div>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button class="btn btn-primary" id="btn-save-settings">설정 저장</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       [모달 2] 유튜브 노래방 영상 검색
+<!-- ... existing code ... -->
+  <div id="test-player-host"><div id="yt-test-player"></div></div>
+  <div id="toast"></div>
+
+  <script>
+    /* =========================================================================
+       [MODULE 0] Firebase Firestore 실시간 연동 (완전 격리 · 동적 import)
+       - Vercel 등 외부 호스팅에서 설정이 없어도 앱 전체 버튼 동작에 절대 영향 없음
+       ========================================================================= */
+    const appId = typeof __app_id !== "undefined" ? __app_id : "song-quiz-classroom";
+    let fbDb = null;
+    let fbAuth = null;
+    let fbUser = null;
+    let fbReady = false;
+    let fbApi = null;
+
+    async function initFirebase() {
+      try {
+        let rawConfig = null;
+        if (state.settings && state.settings.firebaseConfig && state.settings.firebaseConfig.trim()) {
+          rawConfig = state.settings.firebaseConfig.trim();
+        } else if (typeof __firebase_config !== "undefined" && __firebase_config) {
+          rawConfig = __firebase_config;
+        }
+        if (!rawConfig) {
+          fbReady = false;
+          return false;
+        }
+
+        const config = typeof rawConfig === "string" ? JSON.parse(rawConfig) : rawConfig;
+        if (!config || !config.apiKey || !config.projectId) {
+          fbReady = false;
+          return false;
+        }
+
+        const [appMod, authMod, fsMod] = await Promise.all([
+          import("https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js"),
+          import("https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js"),
+          import("https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js")
+        ]);
+
+        fbApi = {
+          doc: fsMod.doc,
+          setDoc: fsMod.setDoc,
+          updateDoc: fsMod.updateDoc,
+          collection: fsMod.collection,
+          onSnapshot: fsMod.onSnapshot
+        };
+
+        const existingApps = appMod.getApps ? appMod.getApps() : [];
+        const app = existingApps.length > 0 ? existingApps[0] : appMod.initializeApp(config);
+        fbAuth = authMod.getAuth(app);
+        fbDb = fsMod.getFirestore(app);
+
+        if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
+          const cred = await authMod.signInWithCustomToken(fbAuth, __initial_auth_token);
+          fbUser = cred.user;
+        } else {
+          const cred = await authMod.signInAnonymously(fbAuth);
+          fbUser = cred.user;
+        }
+        fbReady = true;
+        return true;
+      } catch (err) {
+        fbReady = false;
+        console.warn("Firebase 초기화 생략(교사용 단독 모드 동작):", err);
+        return false;
+      }
+    }
+
+    function roomDocRef(roomCode) {
+      return fbApi.doc(fbDb, "artifacts", appId, "public", "data", "quiz_rooms", roomCode);
+    }
+    function playersColRef() {
+      return fbApi.collection(fbDb, "artifacts", appId, "public", "data", "quiz_players");
+    }
+    function playerDocRef(roomCode, studentId) {
+      return fbApi.doc(fbDb, "artifacts", appId, "public", "data", "quiz_players", `${roomCode}_${studentId}`);
+    }
+    function answersColRef() {
+      return fbApi.collection(fbDb, "artifacts", appId, "public", "data", "quiz_answers");
+    }
+    function answerDocRef(roomCode, roundIndex, studentId) {
+      return fbApi.doc(fbDb, "artifacts", appId, "public", "data", "quiz_answers", `${roomCode}_${roundIndex}_${studentId}`);
+    }
+
+    /* =========================================================================
+       [MODULE 1] 상수, 기본 추천곡 데이터 (최신가요 22곡 + 초등 떼창 17곡)
+<!-- ... existing code ... -->
+      settings: {
+        apiKey: "",
+        firebaseConfig: "",
+        theme: "stage",
+        gameMode: "normal",
+        sfxEnabled: true,
+        sfxVolume: 70,
+        countdownEnabled: false, // 즉시 재생 우선 기본값 꺼짐
+        autoPauseEnabled: false,
+        autoPauseSec: 15
+      },
+<!-- ... existing code ... -->
+    async function syncRoomStateToFirestore(statusOverride = null) {
+      if (!fbReady || !fbUser || !fbApi || !state.quiz.roomCode) return;
+      const valid = getValidQuizQuestions();
+      const status = statusOverride || (state.quiz.inOpening ? "opening" : "playing");
+      try {
+        await fbApi.setDoc(roomDocRef(state.quiz.roomCode), {
+          roomCode: state.quiz.roomCode,
+          setName: state.setName,
+          totalQuestions: valid.length,
+          currentIndex: state.quiz.index,
+          revealed: state.quiz.revealed,
+          status,
+          roundScoresJson: JSON.stringify(state.quiz.roundScores),
+          updatedAt: Date.now()
+        }, { merge: true });
+      } catch (err) {
+        console.warn("방 상태 동기화 오류:", err);
+      }
+    }
+
+    function startTeacherRoomListeners(roomCode) {
+      stopTeacherRoomListeners();
+      if (!fbReady || !fbUser || !fbApi) return;
+
+      // 접속 학생 실시간 구독
+      state.quiz.unsubPlayers = fbApi.onSnapshot(playersColRef(), (snap) => {
+        const list = [];
+        snap.forEach(d => {
+          const data = d.data();
+          if (data.roomCode === roomCode) list.push(data);
+        });
+        list.sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0));
+        state.quiz.players = list;
+        document.getElementById("opening-player-count").textContent = list.length;
+        document.getElementById("topbar-player-count").textContent = list.length;
+        renderScoreboardModalIfOpen();
+      }, (err) => console.warn("학생 목록 구독 오류:", err));
+
+      // 제출 답안 실시간 구독
+      state.quiz.unsubAnswers = fbApi.onSnapshot(answersColRef(), (snap) => {
+        const list = [];
+        snap.forEach(d => {
+          const data = d.data();
+          if (data.roomCode === roomCode) list.push(data);
+        });
+        list.sort((a, b) => (a.submittedAt || 0) - (b.submittedAt || 0));
+        state.quiz.allAnswers = list;
+        renderLiveSubmitStatus();
+        if (state.quiz.revealed) {
+          recalculateRoundScores(state.quiz.index, false);
+          renderAnswersGradingPanel();
+        }
+      }, (err) => console.warn("답안 구독 오류:", err));
+    }
+<!-- ... existing code ... -->
+    async function joinStudentRoom() {
+      const code = document.getElementById("student-room-input").value.trim();
+      const name = document.getElementById("student-name-input").value.trim();
+      if (!/^\d{6}$/.test(code)) return showToast("6자리 방 코드를 입력해 주세요.");
+      if (!name) return showToast("이름을 입력해 주세요.");
+      if (!fbReady || !fbUser || !fbApi) return showToast("실시간 서버가 설정되지 않았습니다. 교사 설정에서 Firebase JSON을 입력해 주세요.");
+
+      state.student.roomCode = code;
+      state.student.studentName = name;
+      state.student.studentId = fbUser.uid || uid("stu");
+      state.student.submittedByRound = {};
+
+      try {
+        await fbApi.setDoc(playerDocRef(code, state.student.studentId), {
+          roomCode: code,
+          studentId: state.student.studentId,
+          studentName: name,
+          joinedAt: Date.now()
+        }, { merge: true });
+      } catch (err) {
+        return showToast("입장 중 오류가 발생했습니다.");
+      }
+
+      document.getElementById("student-header-name").textContent = `${name} 학생`;
+      document.getElementById("student-room-label").textContent = `방 코드: ${code}`;
+      document.getElementById("student-join-card").classList.add("hidden");
+      document.getElementById("student-play-card").classList.remove("hidden");
+
+      if (state.student.unsubRoom) state.student.unsubRoom();
+      state.student.unsubRoom = fbApi.onSnapshot(roomDocRef(code), (snap) => {
+        if (!snap.exists()) {
+          document.getElementById("student-status-msg").textContent = "방을 찾을 수 없습니다. 방 코드를 확인해 주세요.";
+          return;
+        }
+        state.student.roomData = snap.data();
+        renderStudentPlayUI();
+      }, (err) => console.warn("방 구독 오류:", err));
+    }
+<!-- ... existing code ... -->
+    async function submitStudentAnswer(e) {
+      e.preventDefault();
+      const input = document.getElementById("student-answer-input");
+      const ans = input.value.trim();
+      if (!ans) return showToast("답을 입력해 주세요.");
+      if (!fbReady || !fbUser || !fbApi || !state.student.roomData) return;
+
+      const roundIdx = Number(state.student.roomData.currentIndex) || 0;
+      try {
+        await fbApi.setDoc(answerDocRef(state.student.roomCode, roundIdx, state.student.studentId), {
+          roomCode: state.student.roomCode,
+          roundIndex: roundIdx,
+          studentId: state.student.studentId,
+          studentName: state.student.studentName,
+          answer: ans,
+          submittedAt: Date.now()
+        });
+        state.student.submittedByRound[roundIdx] = ans;
+        input.value = "";
+        renderStudentPlayUI();
+        showToast("답안을 제출했습니다!");
+      } catch {
+        showToast("제출 중 오류가 발생했습니다.");
+      }
+    }
+<!-- ... existing code ... -->
+    function openSettingsModal() {
+      document.getElementById("input-theme").value = state.settings.theme || "stage";
+      document.getElementById("input-game-mode").value = state.settings.gameMode || "normal";
+      document.getElementById("input-sfx-enabled").checked = Boolean(state.settings.sfxEnabled);
+      document.getElementById("input-sfx-volume").value = state.settings.sfxVolume ?? 70;
+      document.getElementById("sfx-volume-label").textContent = `${state.settings.sfxVolume ?? 70}%`;
+      document.getElementById("input-countdown-enabled").checked = Boolean(state.settings.countdownEnabled);
+      document.getElementById("input-auto-pause-enabled").checked = Boolean(state.settings.autoPauseEnabled);
+      document.getElementById("input-auto-pause-sec").value = state.settings.autoPauseSec || 15;
+      document.getElementById("input-api-key").value = state.settings.apiKey || "";
+      document.getElementById("input-firebase-config").value = state.settings.firebaseConfig || "";
+      document.getElementById("firebase-config-status").textContent = fbReady
+        ? "✅ Firebase 실시간 서버에 연결되어 있습니다."
+        : "비워두면 교사용 단독 퀴즈 모드로 오류 없이 동작합니다. (Vercel 배포 후 학생 QR 참여를 쓸 때만 입력)";
+      document.getElementById("modal-settings").classList.remove("hidden");
+    }
+<!-- ... existing code ... -->
+      document.getElementById("btn-save-settings").addEventListener("click", async () => {
+        state.settings.theme = document.getElementById("input-theme").value;
+        state.settings.gameMode = document.getElementById("input-game-mode").value;
+        state.settings.sfxEnabled = document.getElementById("input-sfx-enabled").checked;
+        state.settings.sfxVolume = Number(document.getElementById("input-sfx-volume").value) || 0;
+        state.settings.countdownEnabled = document.getElementById("input-countdown-enabled").checked;
+        state.settings.autoPauseEnabled = document.getElementById("input-auto-pause-enabled").checked;
+        state.settings.autoPauseSec = Math.max(3, Number(document.getElementById("input-auto-pause-sec").value) || 15);
+        state.settings.apiKey = document.getElementById("input-api-key").value.trim();
+        state.settings.firebaseConfig = document.getElementById("input-firebase-config").value.trim();
+        saveSettingsToStorage(); applyTheme(); updateSnippetBadge();
+        document.getElementById("modal-settings").classList.add("hidden");
+        showToast("설정을 저장했습니다.");
+        if (state.settings.firebaseConfig) {
+          const ok = await initFirebase();
+          if (ok) showToast("Firebase 실시간 참여 서버가 연결되었습니다!");
+        }
+      });
+<!-- ... existing code ... -->
+    // 앱 초기화 (Firebase 연결 여부와 무관하게 UI와 버튼 이벤트를 최우선 실행)
+    (function init() {
+      try {
+        if (location.protocol === "file:") {
+          document.getElementById("file-protocol-banner").classList.remove("hidden");
+        }
+        loadAllFromStorage();
+        loadYouTubeIframeAPI();
+        renderSavedSetsDropdown();
+        renderQuestionList();
+        renderRecommendedList();
+        bindEvents();
+
+        // URL에 ?room=123456 파라미터가 있으면 자동으로 학생 참여 화면 열기
+        const urlRoom = new URLSearchParams(location.search).get("room");
+        if (urlRoom) enterStudentMode(urlRoom);
+      } catch (err) {
+        console.error("초기화 오류:", err);
+      }
+
+      // Firebase는 백그라운드에서 안전하게 비동기 초기화
+      initFirebase().catch(() => {});
+    })();
+  </script>
+</body>
+</html>
